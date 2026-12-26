@@ -530,21 +530,19 @@ impl<'a> NativeParent<'a> {
             r.body.context.max_candidate_bytes == self.execution().max_candidate_bytes,
             "Open differs from parent byte limit"
         );
-        let input = if r.header.kind != NO_REVEAL
-            && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ
-        {
-            use ssz::Decode;
-            let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
-                .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
-            ensure!(
-                (input.transactions.len() as u64 > self.execution().max_transactions)
-                    == (r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT),
-                "candidate transaction count contradicts result"
-            );
-            Some(input)
-        } else {
-            None
-        };
+        let input =
+            if r.header.kind != NO_REVEAL && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ {
+                let input = crate::normal::InputView::from_canonical_ssz(&r.original_input)
+                    .context("invalid candidate input")?;
+                ensure!(
+                    (input.transactions.len() as u64 > self.execution().max_transactions)
+                        == (r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT),
+                    "candidate transaction count contradicts result"
+                );
+                Some(input)
+            } else {
+                None
+            };
         let fault = r.body.key_reveal_fault()?;
         let key_penalty = r.header.kind == INVALID_PAYLOAD && fault.is_some();
         let resolved = if r.header.kind == NORMAL || key_penalty {
