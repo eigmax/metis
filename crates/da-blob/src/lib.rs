@@ -4,6 +4,7 @@ use alloy_eips::eip4844::{FIELD_ELEMENT_BYTES_USIZE as ELEMENT_BYTES, FIELD_ELEM
 #[cfg(feature = "kzg")]
 use alloy_primitives::{B256, Keccak256};
 use anyhow::{Result, ensure};
+use std::borrow::Cow;
 
 const ELEMENTS: usize = FIELD_ELEMENTS_PER_BLOB as usize;
 const ELEMENTS_PER_GROUP: usize = 4;
@@ -27,6 +28,17 @@ pub fn blob_versioned_hash(blob: &[u8; BLOB_BYTES]) -> Result<B256> {
 /// prefixes. Check the last partial group in logical order, after decoding.
 /// The Blob itself is not authenticated here.
 pub fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    unpack_payload_into(blob, used, &mut payload)?;
+    Ok(payload)
+}
+
+/// [`unpack_payload`] appended to `stream`, which is undefined after an error.
+pub fn unpack_payload_into(
+    blob: &[u8; BLOB_BYTES],
+    used: usize,
+    stream: &mut Vec<u8>,
+) -> Result<()> {
     ensure!(
         (1..=CAPACITY).contains(&used),
         "invalid blob payload length"
@@ -34,24 +46,25 @@ pub fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
     let groups = used.div_ceil(PAYLOAD_PER_GROUP);
     let (encoded, unused) = blob.split_at(groups * GROUP_BYTES);
     ensure!(unused.iter().all(|&b| b == 0), "nonzero blob padding");
-    let mut payload = Vec::with_capacity(groups * PAYLOAD_PER_GROUP);
+    let start = stream.len();
+    stream.reserve(groups * PAYLOAD_PER_GROUP);
     for group in encoded.as_chunks::<GROUP_BYTES>().0 {
         let (a, b, c, d) = (group[0], group[32], group[64], group[96]);
         ensure!((a | b | c | d) & 0xc0 == 0, "invalid blob element");
-        payload.extend_from_slice(&group[1..32]);
-        payload.push(a | ((b & 0x30) << 2));
-        payload.extend_from_slice(&group[33..64]);
-        payload.push((b & 0x0f) | ((d & 0x0f) << 4));
-        payload.extend_from_slice(&group[65..96]);
-        payload.push(c | ((d & 0x30) << 2));
-        payload.extend_from_slice(&group[97..]);
+        stream.extend_from_slice(&group[1..32]);
+        stream.push(a | ((b & 0x30) << 2));
+        stream.extend_from_slice(&group[33..64]);
+        stream.push((b & 0x0f) | ((d & 0x0f) << 4));
+        stream.extend_from_slice(&group[65..96]);
+        stream.push(c | ((d & 0x30) << 2));
+        stream.extend_from_slice(&group[97..]);
     }
     ensure!(
-        payload[used..].iter().all(|&b| b == 0),
+        stream[start + used..].iter().all(|&b| b == 0),
         "nonzero blob padding"
     );
-    payload.truncate(used);
-    Ok(payload)
+    stream.truncate(start + used);
+    Ok(())
 }
 
 #[cfg(feature = "kzg")]
@@ -120,7 +133,8 @@ pub fn segment_public_values(
 }
 
 /// Decode one framed record stream under the caller's authenticated raw-size and window limit.
-pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+/// Uncompressed records are borrowed from `input`.
+pub fn decode_segment(input: &[u8], limit: usize) -> Result<Cow<'_, [u8]>> {
     use ruzstd::decoding::StreamingDecoder;
     use std::io::Read;
     ensure!(input.len() >= 22, "truncated segment");
@@ -136,7 +150,7 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
     let records = match codec {
         0 => {
             ensure!(raw_len == encoded_len, "invalid NONE segment length");
-            frame.to_vec()
+            Cow::Borrowed(frame)
         }
         1 => {
             // RFC 8878 §3.1.1.1 places the descriptor after the four-byte magic number.
@@ -173,7 +187,7 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
                     "frame checksum"
                 );
             }
-            out
+            Cow::Owned(out)
         }
         _ => anyhow::bail!("unknown segment codec"),
     };
@@ -181,7 +195,7 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
         records.len() as u64 == raw_len,
         "decompressed length mismatch"
     );
-    let mut cursor = records.as_slice();
+    let mut cursor = &records[..];
     for _ in 0..count {
         let (prefix, rest) = cursor
             .split_at_checked(4)
@@ -328,7 +342,7 @@ mod tests {
         segment.extend_from_slice(&(frame.len() as u64).to_le_bytes());
         let start = segment.len();
         segment.extend_from_slice(&frame);
-        assert_eq!(decode_segment(&segment, CAPACITY).unwrap(), record);
+        assert_eq!(decode_segment(&segment, CAPACITY).unwrap(), &record[..]);
         for (index, value, expected) in [
             (4, 0x2c, "reserved Zstd frame bit"),
             (4, 0x25, "unsupported Zstd frame dictionary"),
@@ -345,7 +359,7 @@ mod tests {
 
         // A non-single-segment frame with no content size and a 1 KiB window.
         segment[start + 4..start + 6].copy_from_slice(&[0x04, 0]);
-        assert_eq!(decode_segment(&segment, 1024).unwrap(), record);
+        assert_eq!(decode_segment(&segment, 1024).unwrap(), &record[..]);
         assert!(matches!(
             decode_segment(&segment, 1023)
                 .unwrap_err()

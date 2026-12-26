@@ -367,19 +367,17 @@ pub fn append_replay_height(prior: B256, height: u64, inputs: &[u8]) -> Result<B
         "replay inputs exceed record size limit"
     );
 
-    // One call over the whole record: a Guest runs `keccak256` on its
-    // precompile, and the incremental hasher in software. The domain, the
-    // height and the length come first: 32 + 8 + 4 bytes.
-    let mut record = Vec::with_capacity(44 + inputs.len());
-    record.extend_from_slice(keccak256(b"METIS_REPLAY_RECORD_V1").as_slice());
-    record.extend_from_slice(&height.to_be_bytes());
-    record.extend_from_slice(&u32::try_from(inputs.len())?.to_be_bytes());
-    record.extend_from_slice(inputs);
+    let record = crate::keccak256_parts(&[
+        keccak256(b"METIS_REPLAY_RECORD_V1").as_slice(),
+        &height.to_be_bytes(),
+        &u32::try_from(inputs.len())?.to_be_bytes(),
+        inputs,
+    ]);
 
     let mut step = Keccak256::new();
     step.update(keccak256(b"METIS_REPLAY_STEP_V1"));
     step.update(prior);
-    step.update(keccak256(record));
+    step.update(record.0);
     Ok(step.finalize())
 }
 
