@@ -9,8 +9,8 @@ use tree_hash_derive::TreeHash;
 
 type Root = [u8; 32];
 const NOTICE_LEAD_SECONDS: u64 = 1;
-const BID_SIGNING: u8 = 2;
-const BLOCK_SIGNING: u8 = 4;
+pub(crate) const BID_SIGNING: u8 = 2;
+pub(crate) const BLOCK_SIGNING: u8 = 4;
 pub const INVALID_CANDIDATE_SSZ: u8 = 1;
 pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
@@ -448,21 +448,30 @@ pub struct ReplayIdentity<'a> {
     pub parent_execution_time: u64,
 }
 
-#[derive(TreeHash)]
+/// The signature obligations of one height, in the order `auth_roots` commits
+/// them: the winning Bid if there is one, the block, then the key reveals. They
+/// say all a signature check needs, without the record they come from.
+#[derive(Clone, Debug, Decode, Encode)]
+pub struct Obligations {
+    pub(crate) statements: Vec<AuthStatement>,
+    pub(crate) reveals: Vec<KeyRevealAuthStatement>,
+}
+
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub(crate) struct AuthStatement {
-    instance: Root,
-    height: u64,
-    parent_id: Root,
+    pub(crate) instance: Root,
+    pub(crate) height: u64,
+    pub(crate) parent_id: Root,
     parent_root: Root,
     attempt: u64,
-    purpose: u8,
+    pub(crate) purpose: u8,
     entity: u64,
     pub(crate) key_id: Root,
-    object_id: Root,
+    pub(crate) object_id: Root,
     pub(crate) digest: Root,
 }
 
-#[derive(TreeHash)]
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub(crate) struct KeyRevealAuthStatement {
     pub(crate) context: AuthStatement,
     request_id: Root,
@@ -472,6 +481,17 @@ pub(crate) struct KeyRevealAuthStatement {
 }
 
 impl KeyRevealAuthStatement {
+    #[cfg(test)]
+    pub(crate) fn of(context: AuthStatement) -> Self {
+        Self {
+            context,
+            request_id: [0; 32],
+            algorithm: 1,
+            pop_commitment: [0; 32],
+            outcome: 0,
+        }
+    }
+
     pub(crate) fn verify(
         &self,
         policy: &crate::SignaturePolicy,
@@ -788,6 +808,14 @@ impl ReplayInputs {
                 }
             })
             .collect())
+    }
+
+    /// The obligations whose roots [`auth_roots`](Self::auth_roots) returns.
+    pub fn signature_obligations(&self) -> anyhow::Result<Obligations> {
+        Ok(Obligations {
+            statements: self.auth_statements()?,
+            reveals: self.key_reveal_auth_inputs()?,
+        })
     }
 
     pub(crate) fn auth_statements(&self) -> anyhow::Result<Vec<AuthStatement>> {
