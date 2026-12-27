@@ -104,15 +104,16 @@ pub struct Input {
     pub key_reveals: VariableList<crate::key_reveal::KeyRevealCommitment, U16>,
 }
 
-/// An [`Input`] read in place from its canonical SSZ. A candidate is up to
-/// 8 MiB, and a Guest pays for every copy of it.
+/// Where an [`Input`] is in its canonical SSZ. A candidate is up to 8 MiB, and
+/// a Guest pays for every copy of it.
 #[derive(Debug)]
-pub struct InputView<'a> {
-    pub transactions: Vec<&'a [u8]>,
+pub struct InputView {
+    /// The ranges of the transactions in the bytes read.
+    pub transactions: Vec<std::ops::Range<usize>>,
     pub key_reveals: VariableList<crate::key_reveal::KeyRevealCommitment, U16>,
 }
 
-impl<'a> InputView<'a> {
+impl InputView {
     /// The input `bytes` are the canonical encoding of, `None` if they are
     /// not one: the bytes that decode as an [`Input`] and that this input
     /// encodes to again.
@@ -120,7 +121,7 @@ impl<'a> InputView<'a> {
     /// Both offsets of the container and those of the transactions are the
     /// ones an encoder writes, so every byte is an offset or belongs to
     /// exactly one item.
-    pub fn from_canonical_ssz(bytes: &'a [u8]) -> Option<Self> {
+    pub fn from_canonical_ssz(bytes: &[u8]) -> Option<Self> {
         use ssz::{Decode, Encode};
         use ssz_types::typenum::Unsigned;
 
@@ -129,11 +130,12 @@ impl<'a> InputView<'a> {
             let word = bytes.get(at..at.checked_add(4)?)?;
             Some(u32::from_le_bytes(word.try_into().ok()?) as usize)
         };
-        if offset(bytes, 0)? != 8 {
+        const LIST_AT: usize = 8;
+        if offset(bytes, 0)? != LIST_AT {
             return None;
         }
         let reveals_at = offset(bytes, 1)?;
-        let list = bytes.get(8..reveals_at)?;
+        let list = bytes.get(LIST_AT..reveals_at)?;
         let raw_reveals = bytes.get(reveals_at..)?;
 
         let mut transactions = Vec::new();
@@ -156,7 +158,7 @@ impl<'a> InputView<'a> {
                 if transaction.len() > U1048576::USIZE {
                     return None;
                 }
-                transactions.push(transaction);
+                transactions.push(LIST_AT + start..LIST_AT + end);
                 start = end;
             }
         }
@@ -175,14 +177,23 @@ impl<'a> InputView<'a> {
     }
 }
 
-/// The candidate of a record, read and hashed once.
-struct Candidate<'a> {
+/// The candidate of a record, read, hashed and checked against the signed
+/// payload once. Only [`ReplayInputs::candidate`] makes one, and it is only
+/// about the record that made it.
+#[derive(Debug)]
+pub struct Candidate {
     /// The payload commitment the record signs.
     payload: Root,
     /// What the original bytes are described by.
     actual: ObjectDescriptor,
     /// `None` if the original bytes are not canonical SSZ.
-    input: Option<InputView<'a>>,
+    input: Option<InputView>,
+}
+
+impl Candidate {
+    pub fn input(&self) -> Option<&InputView> {
+        self.input.as_ref()
+    }
 }
 
 impl Input {
@@ -601,7 +612,7 @@ impl ReplayInputs {
     }
 
     /// Read the candidate and check it against the signed payload.
-    fn candidate(&self) -> anyhow::Result<Candidate<'_>> {
+    pub fn candidate(&self) -> anyhow::Result<Candidate> {
         use anyhow::ensure;
         use tree_hash::TreeHash;
         let c = &self.body.context;
@@ -684,7 +695,7 @@ impl ReplayInputs {
         self.obligations(&self.candidate()?)
     }
 
-    fn obligations(&self, candidate: &Candidate<'_>) -> anyhow::Result<(Vec<Root>, RevealKeys)> {
+    fn obligations(&self, candidate: &Candidate) -> anyhow::Result<(Vec<Root>, RevealKeys)> {
         use tree_hash::TreeHash;
 
         let reveals = self.key_reveal_inputs(candidate)?;
@@ -703,16 +714,19 @@ impl ReplayInputs {
 
     /// Detached witnesses use the exact checked prefix, including a possible
     /// terminal negative cryptographic obligation.
-    pub fn key_reveal_witness_count(&self) -> anyhow::Result<usize> {
-        Ok(self.key_reveal_auth_inputs()?.len())
+    pub fn key_reveal_witness_count(&self, candidate: &Candidate) -> anyhow::Result<usize> {
+        Ok(self.key_reveal_inputs(candidate)?.len())
     }
 
     /// Required DA openings for this NORMAL candidate, including keys whose
     /// authenticated requests are rejected by business rules.
-    pub fn normal_reveal_keys(&self) -> anyhow::Result<impl Iterator<Item = (u16, Root)>> {
+    pub fn normal_reveal_keys(
+        &self,
+        candidate: &Candidate,
+    ) -> anyhow::Result<impl Iterator<Item = (u16, Root)> + use<>> {
         anyhow::ensure!(self.header.kind == 1, "expected NORMAL replay record");
         Ok(self
-            .key_reveal_auth_inputs()?
+            .key_reveal_inputs(candidate)?
             .into_iter()
             .map(|statement| (statement.algorithm, statement.context.key_id)))
     }
@@ -723,7 +737,7 @@ impl ReplayInputs {
 
     fn key_reveal_inputs(
         &self,
-        candidate: &Candidate<'_>,
+        candidate: &Candidate,
     ) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
         use crate::key_reveal::{KeyRevealFaultStage, KeyRevealOutcome};
         use anyhow::{Context, anyhow, ensure};
@@ -950,7 +964,8 @@ impl ReplayRecord {
             bidder,
             &self.signatures(),
             &self.signer_keys,
-        )
+        )?;
+        Ok(())
     }
 }
 
@@ -974,6 +989,7 @@ impl Header {
 impl ReplayInputs {
     /// Check the native signatures in Bid and Result order
     /// using the keys derived independently from the historical parent.
+    /// Returns the candidate that was checked.
     pub fn authenticate_signed<'a>(
         &self,
         parent: &Head,
@@ -982,9 +998,9 @@ impl ReplayInputs {
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
         signatures: &[&[u8]],
         signer_keys: &[crate::SigningKey],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Candidate> {
         use anyhow::ensure;
-        let key = self.authenticate_roles(parent, identity, validator, bidder)?;
+        let (key, candidate) = self.check_roles(parent, identity, validator, bidder)?;
         let policy = crate::SignaturePolicy::signing(self.body.context.protocol_version)?;
         let statements = self.auth_statements()?;
         ensure!(
@@ -1010,7 +1026,7 @@ impl ReplayInputs {
                 "invalid native signature"
             );
         }
-        Ok(())
+        Ok(candidate)
     }
 
     /// Check structure and historical role bindings before deriving State obligations.
@@ -1026,16 +1042,16 @@ impl ReplayInputs {
     }
 
     /// [`authenticate_roles`](Self::authenticate_roles), then
-    /// [`auth_roots`](Self::auth_roots), from one reading of the candidate.
+    /// [`auth_roots`](Self::auth_roots), from the candidate returned with them.
     pub fn authenticate_obligations<'a>(
         &self,
         parent: &Head,
         identity: ReplayIdentity<'_>,
         validator: &crate::KeyRecord,
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
-    ) -> anyhow::Result<Vec<Root>> {
+    ) -> anyhow::Result<(Vec<Root>, Candidate)> {
         let (_, candidate) = self.check_roles(parent, identity, validator, bidder)?;
-        Ok(self.obligations(&candidate)?.0)
+        Ok((self.obligations(&candidate)?.0, candidate))
     }
 
     fn check_roles<'a>(
@@ -1047,7 +1063,7 @@ impl ReplayInputs {
         }: ReplayIdentity<'_>,
         validator: &crate::KeyRecord,
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
-    ) -> anyhow::Result<(Option<&'a crate::KeyRecord>, Candidate<'_>)> {
+    ) -> anyhow::Result<(Option<&'a crate::KeyRecord>, Candidate)> {
         use anyhow::{Context, ensure};
         let h = &self.header;
         let height = parent
@@ -1216,7 +1232,8 @@ mod tests {
 
         if let (Some(actual), Some(expected)) = (actual, expected) {
             let transactions: Vec<&[u8]> = expected.transactions.iter().map(|t| &t[..]).collect();
-            assert_eq!(actual.transactions, transactions);
+            let ranges = actual.transactions.iter().cloned();
+            assert_eq!(ranges.map(|r| &bytes[r]).collect::<Vec<_>>(), transactions);
             assert_eq!(actual.key_reveals, expected.key_reveals);
             assert_eq!(
                 actual.key_reveal_request_bytes(),

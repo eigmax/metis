@@ -421,7 +421,7 @@ pub(super) fn visit_stream(
                 metis_protocol::SignaturePolicy::enrollment(inputs.body.context.protocol_version)?;
             let reveals = match reveals {
                 Some(keys) => keys,
-                None => inputs.normal_reveal_keys()?.collect(),
+                None => inputs.normal_reveal_keys(&inputs.candidate()?)?.collect(),
             };
 
             for (expected_algorithm, id) in reveals {
